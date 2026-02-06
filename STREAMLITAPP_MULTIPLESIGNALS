@@ -1,0 +1,154 @@
+import streamlit as st
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.signal import filtfilt, iirfilter, welch
+from scipy.stats import gaussian_kde
+import pywt
+import librosa
+#wvlet denoising
+def wavelet_denoise(signal, level=6, wavelet='db4'):
+    coeffs = pywt.wavedec(signal, wavelet, level=level)
+    sigma = np.median(np.abs(coeffs[-1])) / 0.6745
+    threshold = sigma * np.sqrt(2 * np.log(len(signal)))
+    coeffs_thresh = [coeffs[0]]
+    for c in coeffs[1:]:
+        coeffs_thresh.append(pywt.threshold(c, value=threshold, mode='soft'))
+    return pywt.waverec(coeffs_thresh, wavelet)
+#snr dispaly
+def compute_snr(signal, noise):
+    return 10 * np.log10(np.var(signal) / np.var(noise))
+
+#remove NaNs/Infs
+def clean_signal(signal):
+    signal = np.nan_to_num(signal, nan=0.0, posinf=0.0, neginf=0.0)  # Replace NaNs/Infs with 0
+    return signal
+
+# Main app
+st.title("Signal Processing Web App")
+st.write("Select a signal type, upload the file, and process it!")
+
+# Signal type selection
+signal_type = st.selectbox("Choose Signal Type", ["EEG", "EMG", "Radar", "Audio"])
+
+# File upload based on type
+if signal_type in ["EEG", "EMG", "Radar"]:
+    uploaded_file = st.file_uploader("Upload CSV file", type=["csv"])
+    file_type = "CSV"
+else:
+    uploaded_file = st.file_uploader("Upload MP3 file", type=["mp3"])
+    file_type = "MP3"
+
+if uploaded_file is not None:
+    st.write(f"Processing {signal_type} from {file_type} file...")
+    
+    # Load signal based on type
+    if signal_type == "Audio":
+        signal, fs = librosa.load(uploaded_file, sr=None, mono=True)
+    else:
+        data = pd.read_csv(uploaded_file, header=None)
+        signal = data.iloc[:, 0].values
+        fs = 1000  # Default; adjust if CSV has time column
+    
+    # Clean initial signal
+    signal = clean_signal(signal)
+    
+    # Tailor parameters based on signal nature
+    if signal_type == "EEG":
+        cutoff_hp = 0.5  # Low freq for brain waves
+        artifact_thresh = 100  # µV for eye blinks
+    elif signal_type == "EMG":
+        cutoff_hp = 10  # High freq for muscle artifacts
+        artifact_thresh = None  # No threshold
+    elif signal_type == "Radar":
+        cutoff_hp = 1.0  # For Doppler shifts
+        artifact_thresh = None
+    elif signal_type == "Audio":
+        cutoff_hp = 20  # Human hearing range
+        artifact_thresh = None
+    
+    # Denoise: Histogram
+    fig, axs = plt.subplots(6, 2, figsize=(12, 24))
+    axs[0, 0].hist(signal, bins=50, density=True, alpha=0.7)
+    axs[0, 0].set_title(f'{signal_type}: Original Histogram')
+    axs[0, 0].set_xlabel('Amplitude')
+    axs[0, 0].set_ylabel('Density')
+    
+    # Denoise: Filters
+    b_hp, a_hp = iirfilter(4, cutoff_hp / (fs / 2), btype='high', ftype='butter')
+    signal_bw_removed = filtfilt(b_hp, a_hp, signal)
+    b_notch, a_notch = iirfilter(4, [49 / (fs / 2), 51 / (fs / 2)], btype='bandstop', ftype='butter')
+    signal_filtered = filtfilt(b_notch, a_notch, signal_bw_removed)
+    
+    # Clean after filtering
+    signal_filtered = clean_signal(signal_filtered)
+    
+    # AWGN Reduction
+    signal_denoised_temp = wavelet_denoise(signal_filtered, level=6)
+    
+    # Clean after denoising
+    signal_denoised_temp = clean_signal(signal_denoised_temp)
+    
+    # Artifact Removal
+    if signal_type == "EEG" and artifact_thresh:
+        signal_denoised = signal_denoised_temp.copy()
+        signal_denoised[np.abs(signal_denoised_temp) > artifact_thresh] = np.median(signal_denoised_temp)
+    elif signal_type == "EMG":
+        b_art, a_art = iirfilter(2, 10 / (fs / 2), btype='high', ftype='butter')
+        signal_denoised = filtfilt(b_art, a_art, signal_denoised_temp)
+    elif signal_type == "Radar":
+        signal_denoised = np.convolve(signal_denoised_temp, np.ones(10)/10, mode='same')
+    elif signal_type == "Audio":
+        noise_est = np.mean(np.abs(signal_denoised_temp[:int(0.1 * fs)]))
+        signal_denoised = signal_denoised_temp * (np.abs(signal_denoised_temp) > noise_est)
+    else:
+        signal_denoised = signal_denoised_temp
+    
+    # Final clean
+    signal_denoised = clean_signal(signal_denoised)
+    
+    # Compare Before/After
+    axs[0, 1].plot(signal[:min(1000, len(signal))])
+    axs[0, 1].set_title(f'{signal_type}: Original (first 1000 samples)')
+    axs[1, 0].plot(signal_denoised[:min(1000, len(signal_denoised))])
+    axs[1, 0].set_title(f'{signal_type}: Denoised (first 1000 samples)')
+    
+    # SNR Text and Plot
+    snr_orig = compute_snr(signal, signal - np.mean(signal))
+    snr_denoised = compute_snr(signal_denoised, signal_denoised - np.mean(signal_denoised))
+    st.write(f"**SNR Comparison:** Original: {snr_orig:.2f} dB, Denoised: {snr_denoised:.2f} dB")
+    axs[1, 1].bar(['Original', 'Denoised'], [snr_orig, snr_denoised], color=['red', 'green'])
+    axs[1, 1].set_title(f'{signal_type}: SNR Comparison')
+    axs[1, 1].set_ylabel('SNR (dB)')
+    
+    # PDF
+    try:
+        kde = gaussian_kde(signal_denoised)
+        x_pdf = np.linspace(np.min(signal_denoised), np.max(signal_denoised), 1000)
+        axs[2, 0].plot(x_pdf, kde(x_pdf))
+        axs[2, 0].set_title(f'{signal_type}: PDF of Denoised')
+        axs[2, 0].set_xlabel('Amplitude')
+        axs[2, 0].set_ylabel('Density')
+    except ValueError:
+        axs[2, 0].text(0.5, 0.5, 'PDF: Data contains NaNs/Infs', ha='center', va='center', transform=axs[2, 0].transAxes)
+        axs[2, 0].set_title(f'{signal_type}: PDF (Error)')
+    
+    # PSD
+    freqs, psd = welch(signal_denoised, fs=fs, nperseg=1024)
+    axs[2, 1].semilogy(freqs, psd)
+    axs[2, 1].set_title(f'{signal_type}: PSD of Denoised')
+    axs[2, 1].set_xlabel('Frequency (Hz)')
+    axs[2, 1].set_ylabel('Power')
+    
+    # Windowing
+    T = len(signal_denoised)
+    window_sizes = [T, T//2, T//4, T//18, T//16]
+    for i, win_len in enumerate(window_sizes):
+        row, col = divmod(i + 6, 2)
+        axs[row, col].plot(signal_denoised[:min(win_len, T)])
+        axs[row, col].set_title(f'{signal_type}: Window {win_len} samples')
+        axs[row, col].set_xlabel('Samples')
+        axs[row, col].set_ylabel('Amplitude')
+    
+    st.pyplot(fig)
+    st.success("Processing complete!")
